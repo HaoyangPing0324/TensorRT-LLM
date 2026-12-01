@@ -60,6 +60,7 @@ from .sampler_common import (
     DEFAULT_BEAM_IDX,
     DEFAULT_STEP_IDX,
     FinishReasonsList,
+    RequestSeeds,
     SampleType,
     _BatchedSamplingResult,
     _get_beam_width_out,
@@ -998,10 +999,12 @@ class TorchSampler(Sampler[SampleStateTorch], AsyncWorkerMixin):
         """
         params = self._fast_params
         assert params is not None
-        row_seeds = self._seed_manager.take_row_seeds(live_slots_per_row, device=params.seed.device)
         live_rows = len(live_slots_per_row)
-        params.seed[:live_rows].copy_(row_seeds.seed, non_blocking=True)
-        params.offset[:live_rows].copy_(row_seeds.offset, non_blocking=True)
+        self._seed_manager.take_row_seeds(
+            live_slots_per_row,
+            device=params.seed.device,
+            out=RequestSeeds(seed=params.seed[:live_rows], offset=params.offset[:live_rows]),
+        )
 
     @override
     def sample_in_graph(

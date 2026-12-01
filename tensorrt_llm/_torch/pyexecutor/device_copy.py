@@ -124,6 +124,9 @@ class CopySite(CopySiteEnum):
     SPEC_RNG_REQUEST_OFFSETS = ("spec.rng_request_offsets", Direction.H2D)
     SPEC_RNG_SEEDS = ("spec.rng_seeds", Direction.H2D)
     SPEC_RNG_OFFSETS = ("spec.rng_offsets", Direction.H2D)
+    # TorchSampler: live rows consumed by the forward graph's sampling tail.
+    SAMPLER_RNG_SEEDS = ("sampler.rng_seeds", Direction.H2D)
+    SAMPLER_RNG_OFFSETS = ("sampler.rng_offsets", Direction.H2D)
 
 
 class PrologueOp(Protocol):

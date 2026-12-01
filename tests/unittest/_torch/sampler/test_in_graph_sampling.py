@@ -42,7 +42,7 @@ import torch
 
 from tensorrt_llm._torch.pyexecutor.llm_request import LlmRequest, LogprobMode, SamplingConfig
 from tensorrt_llm._torch.pyexecutor.sampler.sampler import TorchSampler
-from tensorrt_llm._torch.pyexecutor.sampler.sampler_common import SampleType
+from tensorrt_llm._torch.pyexecutor.sampler.sampler_common import RequestSeeds, SampleType
 from tensorrt_llm._torch.pyexecutor.sampler.sampling_resolution import SlotSamplingParams
 from tensorrt_llm._torch.pyexecutor.sampler.seed_manager import _SeedManager
 from tensorrt_llm.sampling_params import SamplingParams
@@ -456,10 +456,49 @@ class TestStaging:
         # _SeedManager exists to prevent.
         live = make_request(sampling={**FAST_PARAMS, "seed": 7}, py_request_id=1, py_seq_slot=0)
         dummy = make_request(py_request_id=99, py_seq_slot=None, is_dummy=True)
-        before = sampler._seed_manager._offsets.clone()
+        before = sampler._seed_manager._offsets.copy()
 
         self._stage(sampler, self._batch(live, dummy, dummy), SampleType.FAST)
 
         after = sampler._seed_manager._offsets
         moved = [s for s in range(self.MAX_SEQUENCES) if after[s] != before[s]]
         assert moved == [0], f"only the live slot may advance, but {moved} did"
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="RNG staging writes CUDA buffers")
+@pytest.mark.parametrize("seeded_slots", [[], [0, 1, 2], [0]])
+def test_direct_rng_staging_preserves_graph_buffers_and_streams(seeded_slots: list[int]) -> None:
+    """Changing row counts must neither replay RNG windows nor replace graph inputs."""
+    capacity = 8
+    sentinel = -91
+    device = torch.device("cuda", torch.cuda.current_device())
+    direct = _SeedManager(max_num_sequences=capacity, global_seed=2**40 + 17)
+    reference = _SeedManager(max_num_sequences=capacity, global_seed=2**40 + 17)
+    for manager in (direct, reference):
+        for slot in seeded_slots:
+            manager._slot_seeded[slot] = True
+            manager._seeds[slot] = 2**40 + slot
+    seeds = torch.full((capacity,), sentinel, dtype=torch.int64, device=device)
+    offsets = torch.full_like(seeds, sentinel)
+    # Capture only the consumer: staging runs before replay in the executor.
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        observed_seeds = seeds.clone()
+        observed_offsets = offsets.clone()
+    pointers = seeds.data_ptr(), offsets.data_ptr()
+    previous_seeds = seeds.cpu()
+    previous_offsets = offsets.cpu()
+    for rows in ([2, 0, 0, 1], [0], [], [1, 2, 0], [0, 0]):
+        width = len(rows)
+        expected = reference.take_row_seeds(rows, device=torch.device("cpu"))
+        out = RequestSeeds(seed=seeds[:width], offset=offsets[:width])
+        assert direct.take_row_seeds(rows, device=device, out=out) is out
+        graph.replay()
+        actual_seeds, actual_offsets = observed_seeds.cpu(), observed_offsets.cpu()
+        torch.testing.assert_close(actual_seeds[:width], expected.seed)
+        torch.testing.assert_close(actual_offsets[:width], expected.offset)
+        # Unscheduled/padding rows remain untouched, including an empty step.
+        torch.testing.assert_close(actual_seeds[width:], previous_seeds[width:])
+        torch.testing.assert_close(actual_offsets[width:], previous_offsets[width:])
+        assert (seeds.data_ptr(), offsets.data_ptr()) == pointers
+        previous_seeds, previous_offsets = actual_seeds, actual_offsets

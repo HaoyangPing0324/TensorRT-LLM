@@ -1,6 +1,6 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""Triton kernels for finish reasons, compact stop words, and selected logprobs."""
+"""Triton kernels for sampler metadata, finish reasons, and selected logprobs."""
 
 import functools
 
@@ -10,6 +10,7 @@ import triton.language as tl
 
 __all__ = [
     "MAX_FUSED_ELEMENTS_PER_REQUEST",
+    "fill_unseeded_row_seeds",
     "fused_write_finish_reasons",
     "compact_stop_words",
     "reorder_compact_stop_word_history",
@@ -860,4 +861,29 @@ def store_selected_logprobs(
         processed_rows,
         top_k,
         triton.next_power_of_2(max(32, top_k)),
+    )
+
+
+@triton.jit(do_not_specialize=["seed", "start"])
+def _fill_unseeded_row_seeds_kernel(
+    seed_ptr, offset_ptr, seed, start, num_rows, BLOCK: tl.constexpr
+):
+    row = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    tl.store(seed_ptr + row, seed.to(tl.int64), row < num_rows)
+    tl.store(offset_ptr + row, start.to(tl.int64) + row, row < num_rows)
+
+
+def fill_unseeded_row_seeds(
+    seeds: torch.Tensor, offsets: torch.Tensor, seed: int, start: int
+) -> None:
+    """Fill persistent Philox row buffers without intermediate device tensors."""
+    num_rows = seeds.numel()
+    if num_rows == 0:
+        return
+    if seeds.device.type == "cpu":
+        seeds.fill_(seed)
+        torch.arange(start, start + num_rows, out=offsets)
+        return
+    _fill_unseeded_row_seeds_kernel[(triton.cdiv(num_rows, 256),)](
+        seeds, offsets, seed, start, num_rows, BLOCK=256
     )

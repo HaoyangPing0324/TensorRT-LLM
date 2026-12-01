@@ -25,8 +25,10 @@ import torch
 
 from tensorrt_llm._utils import prefer_pinned
 
+from .. import device_copy
 from ..llm_request import LlmRequest
 from .ops.custom import UNSEEDED_OFFSET_BASE
+from .ops.triton import fill_unseeded_row_seeds
 from .sampler_common import RequestSeeds, request_random_seed
 
 __all__ = ["_SeedManager"]
@@ -54,9 +56,9 @@ class _SeedManager:
 
     def __init__(self, *, max_num_sequences: int, global_seed: int):
         self._global_seed = global_seed
-        # Indexed by py_seq_slot. Host-side int64; copied to device per step.
-        self._seeds = torch.full((max_num_sequences,), global_seed, dtype=torch.int64)
-        self._offsets = torch.zeros((max_num_sequences,), dtype=torch.int64)
+        # Indexed by py_seq_slot. Counters are host state, advanced one row at a time.
+        self._seeds = [global_seed] * max_num_sequences
+        self._offsets = [0] * max_num_sequences
         # Request id currently owning each slot, so that slot reuse by a new
         # request re-seeds instead of inheriting the previous occupant's stream.
         self._slot_owner: list[Optional[int]] = [None] * max_num_sequences
@@ -92,6 +94,7 @@ class _SeedManager:
         slots_per_row: list[int],
         *,
         device: torch.device,
+        out: Optional[RequestSeeds] = None,
     ) -> RequestSeeds:
         """Assign each row of one sampling call its ``(seed, offset)``, and advance.
 
@@ -99,17 +102,28 @@ class _SeedManager:
         expanded per step (a request drawing N tokens this iteration occupies N
         consecutive rows). Every row is given an offset that no earlier row of
         the same stream has used.
+
+        ``out`` writes directly into the caller's persistent row buffers. It
+        must contain exactly one contiguous int64 element per live row, on
+        ``device``. Padding is excluded so it consumes no random numbers.
         """
         num_rows = len(slots_per_row)
+        if out is not None:
+            for tensor in (out.seed, out.offset):
+                assert tensor.shape == (num_rows,) and tensor.dtype == torch.int64
+                assert tensor.device == device and tensor.is_contiguous()
         # Calls without a seeded row are the common case; build them on the
         # device, without a per-row loop or a host-to-device copy.
         if not any(map(self._slot_seeded.__getitem__, slots_per_row)):
             start = self._unseeded_offset
             self._unseeded_offset += num_rows
-            return RequestSeeds(
-                seed=torch.full((num_rows,), self._global_seed, dtype=torch.int64, device=device),
-                offset=torch.arange(start, self._unseeded_offset, dtype=torch.int64, device=device),
-            )
+            if out is None:
+                out = RequestSeeds(
+                    seed=torch.empty(num_rows, dtype=torch.int64, device=device),
+                    offset=torch.empty(num_rows, dtype=torch.int64, device=device),
+                )
+            fill_unseeded_row_seeds(out.seed, out.offset, self._global_seed, start)
+            return out
         seeds: list[int] = []
         offsets: list[int] = []
         for slot in slots_per_row:
@@ -118,10 +132,22 @@ class _SeedManager:
                 offsets.append(self._unseeded_offset)
                 self._unseeded_offset += 1
             else:
-                seeds.append(int(self._seeds[slot]))
-                offsets.append(int(self._offsets[slot]))
+                seeds.append(self._seeds[slot])
+                offsets.append(self._offsets[slot])
                 self._offsets[slot] += 1
         pin = prefer_pinned()
+        if out is not None:
+            device_copy.copy(
+                device_copy.CopySite.SAMPLER_RNG_SEEDS,
+                out.seed,
+                torch.tensor(seeds, dtype=torch.int64, pin_memory=pin),
+            )
+            device_copy.copy(
+                device_copy.CopySite.SAMPLER_RNG_OFFSETS,
+                out.offset,
+                torch.tensor(offsets, dtype=torch.int64, pin_memory=pin),
+            )
+            return out
         return RequestSeeds(
             seed=torch.tensor(seeds, dtype=torch.int64, pin_memory=pin).to(
                 device=device, non_blocking=True
